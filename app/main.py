@@ -10,6 +10,8 @@ Endpoints:
 - GET  /ask/jobs/{job_id} poll an ask job (queued -> running -> done/error)
 - POST /diagnose/jobs     start a mechanic diagnosis of worker health (background)
 - GET  /diagnose/jobs/{job_id} poll a diagnose job
+- POST /plan/jobs         start a command-planning job (background)
+- GET  /plan/jobs/{job_id} poll a plan job
 
 The job endpoints exist so callers behind proxies with a response-wait
 limit never hold one request open for a whole CPU generation: starting a
@@ -33,6 +35,7 @@ from app.config import Settings, get_settings
 from app.diagnose import diagnose_worker
 from app.embeddings import build_embedder
 from app.ingest import ingest_documents, read_companyos_documents
+from app.plan import plan_tasks
 from app.rag import answer_question, build_llm
 from app.schemas import (
     AskJobCreated,
@@ -46,6 +49,9 @@ from app.schemas import (
     HealthResponse,
     IngestRequest,
     IngestResponse,
+    PlanJobCreated,
+    PlanJobStatus,
+    PlanRequest,
     SearchHit,
     SearchRequest,
     SearchResponse,
@@ -327,6 +333,76 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job_id=snapshot["job_id"],
             status=snapshot["status"],
             diagnosis=snapshot["diagnosis"],
+            error=snapshot["error"],
+        )
+
+    # --- Background plan jobs -------------------------------------------------
+    # Same pattern as ask/diagnose jobs: planning is a full CPU generation,
+    # so it runs on a background thread and callers poll with short requests.
+    # The job returns the model's raw plan JSON; CompanyOS validates it.
+    _PLAN_JOB_TTL_SECONDS = 15 * 60
+    plan_jobs: dict[str, dict] = {}
+    plan_jobs_lock = threading.Lock()
+    plan_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plan-job")
+
+    def _run_plan_job(state, job_id: str, body: PlanRequest) -> None:
+        with plan_jobs_lock:
+            if job_id in plan_jobs:
+                plan_jobs[job_id]["status"] = "running"
+        try:
+            plan = plan_tasks(state.llm, body.model_dump())
+        except Exception as exc:  # same surface as the other endpoints: type name only
+            log.exception("plan job %s failed", job_id)
+            with plan_jobs_lock:
+                if job_id in plan_jobs:
+                    plan_jobs[job_id].update(status="error", error=f"Plan failed: {type(exc).__name__}")
+            return
+        with plan_jobs_lock:
+            if job_id in plan_jobs:
+                plan_jobs[job_id].update(status="done", plan=plan)
+
+    @app.post(
+        "/plan/jobs",
+        response_model=PlanJobCreated,
+        status_code=202,
+        dependencies=[Depends(require_auth)],
+    )
+    def start_plan_job(request: Request, body: PlanRequest) -> PlanJobCreated:
+        job_id = uuid.uuid4().hex
+        now = time.time()
+        with plan_jobs_lock:
+            stale = [
+                j
+                for j, job in plan_jobs.items()
+                if now - job["created_at"] > _PLAN_JOB_TTL_SECONDS
+            ]
+            for j in stale:
+                plan_jobs.pop(j, None)
+            plan_jobs[job_id] = {
+                "job_id": job_id,
+                "status": "queued",
+                "plan": None,
+                "error": None,
+                "created_at": now,
+            }
+        plan_executor.submit(_run_plan_job, request.app.state, job_id, body)
+        return PlanJobCreated(job_id=job_id, status="queued")
+
+    @app.get(
+        "/plan/jobs/{job_id}",
+        response_model=PlanJobStatus,
+        dependencies=[Depends(require_auth)],
+    )
+    def get_plan_job(job_id: str) -> PlanJobStatus:
+        with plan_jobs_lock:
+            job = plan_jobs.get(job_id)
+            snapshot = dict(job) if job is not None else None
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="Unknown plan job.")
+        return PlanJobStatus(
+            job_id=snapshot["job_id"],
+            status=snapshot["status"],
+            plan=snapshot["plan"],
             error=snapshot["error"],
         )
 

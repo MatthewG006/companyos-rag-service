@@ -110,3 +110,47 @@ class DiagnoseJobStatus(BaseModel):
     status: str = Field(description="One of: queued, running, done, error.")
     diagnosis: Diagnosis | None = None
     error: str | None = None
+
+
+class PlanAgent(BaseModel):
+    name: str
+    role: str | None = None
+    playbook: str | None = None
+
+
+class PlanProject(BaseModel):
+    name: str
+    slug: str
+
+
+class PlanPage(BaseModel):
+    id: int
+    slug: str
+    title: str
+    status: str = "publish"
+
+
+class PlanRequest(BaseModel):
+    """The planner payload CompanyOS assembles: the owner's words, the
+    planner instructions (output shape + expansion rules), and context."""
+
+    command: str = Field(min_length=1)
+    instructions: str = ""
+    agents: list[PlanAgent] = Field(default_factory=list)
+    projects: list[PlanProject] = Field(default_factory=list)
+    wordpress_pages: list[PlanPage] = Field(default_factory=list)
+
+
+class PlanJobCreated(BaseModel):
+    job_id: str
+    status: str = Field(description="Always 'queued' at creation; poll the job for progress.")
+
+
+class PlanJobStatus(BaseModel):
+    job_id: str
+    status: str = Field(description="One of: queued, running, done, error.")
+    plan: dict | None = Field(
+        default=None,
+        description="The model's raw plan JSON ({'tasks': [...]}); CompanyOS validates it.",
+    )
+    error: str | None = None
